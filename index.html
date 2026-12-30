@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lobby Pong</title>
+<style>
+body{margin:0;background:#0d1117;color:#e6edf3;font:16px system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;gap:12px;padding:16px}
+h1{margin:0;font-size:22px}
+canvas{width:min(100%,800px);aspect-ratio:8/5;background:#010409;border:1px solid #30363d;border-radius:8px;touch-action:none}
+input,button{font:inherit;padding:8px 12px;border-radius:6px;border:1px solid #30363d;background:#161b22;color:inherit}
+button{cursor:pointer;background:#238636}
+.row{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
+#info{min-height:24px;text-align:center;color:#8b949e}
+#code{font:bold 28px monospace;letter-spacing:4px}
+</style>
+</head>
+<body>
+<h1>Lobby Pong</h1>
+<div class="row" id="menu">
+  <input id="name" placeholder="Your name" maxlength="16">
+  <button id="create">Create lobby</button>
+  <input id="join" placeholder="CODE" maxlength="6" size="8">
+  <button id="joinBtn">Join</button>
+</div>
+<div id="code"></div>
+<div id="info">Create a lobby, or enter a friend's code.</div>
+<canvas id="c" width="800" height="500"></canvas>
+<div class="row"><button id="again" hidden>Rematch</button></div>
+<div id="hint">Move with mouse, touch, W/S or arrow keys. First to 7.</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const BROKER = new URLSearchParams(location.search).get('broker') || 'wss://broker.emqx.io:8084/mqtt';
+const W = 800, H = 500, PH = 90, R = 8, SPEED = 700, WIN = 7, AI_WAIT = 45000;
+const myId = Math.random().toString(36).slice(2, 10);
+const clamp = y => Math.max(PH / 2, Math.min(H - PH / 2, y));
+
+/* ---- tiny MQTT 3.1.1 client (QoS 0 only) ---- */
+function mqtt(url, subTopic, onMsg, onReady, onClose) {
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  const str = s => { const b = enc.encode(s); return [b.length >> 8, b.length & 255, ...b]; };
+  const ws = new WebSocket(url, 'mqtt'); ws.binaryType = 'arraybuffer';
+  let buf = [], ping;
+  const send = (type, body) => {
+    if (ws.readyState !== 1) return;
+    const len = []; let n = body.length;
+    do { let d = n % 128; n = Math.floor(n / 128); len.push(n ? d | 128 : d); } while (n);
+    ws.send(new Uint8Array([type, ...len, ...body]));
+  };
+  ws.onopen = () => send(0x10, [...str('MQTT'), 4, 2, 0, 30, ...str('pong' + myId)]);
+  ws.onclose = () => { clearInterval(ping); onClose(); };
+  ws.onmessage = e => {
+    for (const b of new Uint8Array(e.data)) buf.push(b);
+    for (;;) {
+      let len = 0, mul = 1, i = 1, d;
+      do { if (i >= buf.length) return; d = buf[i++]; len += (d & 127) * mul; mul *= 128; } while (d & 128);
+      if (buf.length < i + len) return;
+      const type = buf[0] >> 4, body = buf.slice(i, i + len); buf = buf.slice(i + len);
+      if (type === 2) { send(0x82, [0, 1, ...str(subTopic), 0]); ping = setInterval(() => send(0xC0, []), 15000); }
+      else if (type === 9) onReady();
+      else if (type === 3) {
+        const tl = body[0] * 256 + body[1];
+        try { onMsg(JSON.parse(dec.decode(new Uint8Array(body.slice(2 + tl))))); } catch {}
+      }
+    }
+  };
+  return { pub: (topic, obj) => send(0x30, [...str(topic), ...enc.encode(JSON.stringify(obj))]) };
+}
+
+/* ---- game state ---- */
+let role = null, code = '', net = null, S = null, guest = null, lastHost = 0;
+let myY = H / 2, targetY = H / 2, held = 0;
+const topic = side => `lobbypong/v1/${code}/${side}`;
+
+function newGame() {
+  S = { phase: 'lobby', score: [0, 0], y: [H / 2, H / 2], names: [myName(), ''],
+        bx: W / 2, by: H / 2, vx: 0, vy: 0, turn: 0, waiting: false, winner: null, timer: 0 };
+  approach = 0; answered = 0; waitSince = 0;
+}
+const myName = () => $('name').value.trim() || 'Player';
+
+/* ---- host: authoritative physics ---- */
+let approach = 0, answered = 0, waitSince = 0, guestTarget = H / 2, lastSent = 0, last = 0;
+
+function serve(dir) {
+  const a = (Math.random() - .5) * .9;
+  Object.assign(S, { bx: W / 2, by: H / 2, vx: Math.cos(a) * 340 * dir, vy: Math.sin(a) * 340, phase: 'count', timer: 2 });
+  approach++;
+}
+function startMatch() { S.score = [0, 0]; S.winner = null; serve(Math.random() < .5 ? 1 : -1); }
+
+function hostTick() {
+  const now = performance.now(), dt = Math.min((now - last) / 1000, .05); last = now;
+  if (guest && now - guest.seen > 10000) dropGuest();
+  if (held) targetY = clamp(targetY + held * SPEED * dt);
+  // AI paddles are slower, so fast angled shots can beat them
+  const move = (i, t) => { const v = (i && guest?.ai ? 420 : SPEED) * dt; S.y[i] += Math.max(-v, Math.min(v, t - S.y[i])); };
+
+  // Freeze while an AI guest decides: ball is past halfway and heading to it
+  S.waiting = false;
+  if (guest?.ai && S.phase === 'play' && S.vx > 0 && S.bx >= W / 2 && answered !== approach) {
+    waitSince ||= now;
+    S.waiting = now - waitSince < AI_WAIT;
+  } else waitSince = 0;
+  S.turn = guest?.ai && S.vx > 0 && (S.phase === 'play' || S.phase === 'count') ? approach : 0;
+
+  move(0, targetY);
+  if (guest) move(1, guestTarget);
+
+  if (S.phase === 'count') { S.timer -= dt; if (S.timer <= 0) S.phase = 'play'; }
+  else if (S.phase === 'play' && !S.waiting) {
+    S.bx += S.vx * dt; S.by += S.vy * dt;
+    if (S.by < R) { S.by = R; S.vy = Math.abs(S.vy); }
+    if (S.by > H - R) { S.by = H - R; S.vy = -Math.abs(S.vy); }
+    for (const [i, face, dir] of [[0, 30, 1], [1, W - 30, -1]]) {
+      const reached = dir === 1 ? S.bx - R <= face && S.bx > face - 20 : S.bx + R >= face && S.bx < face + 20;
+      if (reached && S.vx * dir < 0 && Math.abs(S.by - S.y[i]) <= PH / 2 + R) {
+        const off = Math.max(-1, Math.min(1, (S.by - S.y[i]) / (PH / 2)));
+        const sp = Math.min(Math.hypot(S.vx, S.vy) * 1.06, 750);
+        S.vx = Math.cos(off) * sp * dir; S.vy = Math.sin(off) * sp; S.bx = face + R * dir;
+        approach++;
+      }
+    }
+    const scorer = S.bx < -R ? 1 : S.bx > W + R ? 0 : -1;
+    if (scorer >= 0) {
+      if (++S.score[scorer] >= WIN) { S.phase = 'over'; S.winner = scorer; }
+      else serve(scorer === 0 ? 1 : -1);
+    }
+  }
+  if (guest && now - lastSent > 33) { lastSent = now; net.pub(topic('host'), { t: 's', to: guest.id, s: S, a: approach }); }
+}
+
+function dropGuest() {
+  guest = null; S.phase = 'lobby'; S.names[1] = ''; S.score = [0, 0]; S.turn = 0;
+  info('Opponent left. Waiting for a new one...');
+}
+
+function onGuestMsg(m) {
+  if (m.t === 'join') {
+    if (guest && guest.id !== m.id) return net.pub(topic('host'), { t: 'full', to: m.id });
+    if (!guest) {
+      guest = { id: m.id, ai: !!m.ai, seen: performance.now() };
+      S.names[1] = String(m.name || 'Guest').slice(0, 16);
+      guestTarget = H / 2; info(S.names[1] + ' joined' + (guest.ai ? ' (AI)' : ''));
+      startMatch();
+    }
+  }
+  if (!guest || m.id !== guest.id) return;
+  guest.seen = performance.now();
+  if (m.t === 'p' && Number.isFinite(m.y)) { guestTarget = clamp(m.y); if (m.a) answered = m.a; }
+  if (m.t === 'again' && S.phase === 'over') startMatch();
+  if (m.t === 'leave') dropGuest();
+}
+
+/* ---- connect ---- */
+const info = t => $('info').textContent = t;
+
+function start(newRole, newCode) {
+  role = newRole; code = newCode;
+  $('menu').hidden = true; $('code').textContent = code;
+  info('Connecting...');
+  newGame();
+  const mine = role === 'host' ? 'guest' : 'host';
+  net = mqtt(BROKER, topic(mine), role === 'host' ? onGuestMsg : onHostMsg, () => {
+    if (role === 'host') {
+      info('Share this code, or this link: ' + location.href.split('?')[0] + '?code=' + code +
+           (BROKER.includes('emqx') ? '' : '&broker=' + encodeURIComponent(BROKER)));
+      last = performance.now();
+      // A worker timer keeps the host running when the tab is in the background
+      const w = new Worker(URL.createObjectURL(new Blob(['setInterval(()=>postMessage(0),16)'])));
+      w.onmessage = hostTick;
+    } else {
+      info('Looking for lobby...'); lastHost = performance.now();
+      const hello = () => net.pub(topic('guest'), { t: 'join', id: myId, name: myName() });
+      hello(); setInterval(hello, 2000); setInterval(guestTick, 33);
+    }
+  }, () => info('Lost connection to the relay. Reload the page.'));
+}
+
+function onHostMsg(m) {
+  if (m.to !== myId) return;
+  if (m.t === 'full') return info('That lobby is full.');
+  lastHost = performance.now(); S = m.s;
+  info(`Playing against ${S.names[0]}`);
+}
+let prev = 0;
+function guestTick() {
+  const now = performance.now(), dt = Math.min((now - (prev || now)) / 1000, .1); prev = now;
+  if (held) targetY = clamp(targetY + held * SPEED * dt);
+  if (S.phase !== 'lobby') net.pub(topic('guest'), { t: 'p', id: myId, y: Math.round(targetY) });
+  if (now - lastHost > 6000) info('No host found. Check the code, or the host closed the tab.');
+}
+
+$('create').onclick = () => start('host', Array.from(crypto.getRandomValues(new Uint8Array(6)),
+  n => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[n % 32]).join(''));
+$('joinBtn').onclick = () => { const c = $('join').value.trim().toUpperCase(); if (/^[A-Z0-9]{6}$/.test(c)) start('guest', c); else info('Codes are 6 characters.'); };
+$('join').value = new URLSearchParams(location.search).get('code') || '';
+$('again').onclick = () => role === 'host' ? startMatch() : net.pub(topic('guest'), { t: 'again', id: myId });
+addEventListener('pagehide', () => role === 'guest' && net.pub(topic('guest'), { t: 'leave', id: myId }));
+
+/* ---- input ---- */
+const cv = $('c'), g = cv.getContext('2d');
+const point = e => { const r = cv.getBoundingClientRect(); targetY = clamp((e.clientY - r.top) / r.height * H); };
+cv.onpointermove = cv.onpointerdown = point;
+const keys = { w: -1, s: 1, ArrowUp: -1, ArrowDown: 1 };
+addEventListener('keydown', e => { if (e.target.tagName !== 'INPUT' && keys[e.key]) { held = keys[e.key]; e.preventDefault(); } });
+addEventListener('keyup', e => { if (keys[e.key] === held) held = 0; });
+
+/* ---- draw ---- */
+function draw() {
+  requestAnimationFrame(draw);
+  g.clearRect(0, 0, W, H);
+  g.fillStyle = '#30363d';
+  for (let y = 10; y < H; y += 30) g.fillRect(W / 2 - 1, y, 2, 16);
+  if (!S) return;
+  g.textAlign = 'center';
+  g.fillStyle = '#8b949e'; g.font = '48px monospace';
+  g.fillText(S.score[0], W / 2 - 60, 60); g.fillText(S.score[1], W / 2 + 60, 60);
+  g.font = '16px system-ui';
+  g.fillText(S.names[0], W / 4, 30); g.fillText(S.names[1], W * 3 / 4, 30);
+  g.fillStyle = '#58a6ff'; g.fillRect(18, S.y[0] - PH / 2, 12, PH);
+  g.fillStyle = '#f78166'; g.fillRect(W - 30, S.y[1] - PH / 2, 12, PH);
+  g.fillStyle = '#e6edf3'; g.beginPath(); g.arc(S.bx, S.by, R, 0, 7); g.fill();
+  g.font = '24px system-ui';
+  const msg = S.phase === 'lobby' ? 'Waiting for opponent' : S.phase === 'count' ? 'Get ready' :
+    S.phase === 'over' ? S.names[S.winner] + ' wins!' : S.waiting ? S.names[1] + ' is thinking...' : '';
+  g.fillText(msg, W / 2, H / 2 - 40);
+  $('again').hidden = S.phase !== 'over';
+}
+draw();
+</script>
+</body>
+</html>
